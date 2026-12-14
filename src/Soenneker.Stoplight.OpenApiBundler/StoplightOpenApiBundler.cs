@@ -113,11 +113,13 @@ public sealed class StoplightOpenApiBundler : IStoplightOpenApiBundler
 
         if (TryExtractEnvelopeContent(payload, out string? content) && !string.IsNullOrWhiteSpace(content))
         {
-            _logger.LogDebug("Fetched Stoplight node '{NodePath}' via JSON envelope with {CharacterCount} characters", nodePath, content.Length);
+            if (_logger.IsEnabled(LogLevel.Debug))
+                _logger.LogDebug("Fetched Stoplight node '{NodePath}' via JSON envelope with {CharacterCount} characters", nodePath, content.Length);
             return content;
         }
 
-        _logger.LogDebug("Fetched Stoplight node '{NodePath}' as raw payload with {CharacterCount} characters", nodePath, payload.Length);
+        if (_logger.IsEnabled(LogLevel.Debug))
+            _logger.LogDebug("Fetched Stoplight node '{NodePath}' as raw payload with {CharacterCount} characters", nodePath, payload.Length);
 
         return payload;
     }
@@ -469,8 +471,9 @@ public sealed class StoplightOpenApiBundler : IStoplightOpenApiBundler
         SplitReference(reference, out string relativePath, out string? fragment);
 
         string referencedNodePath = ResolveRelativeNodePath(GetDirectoryNodePath(currentNodePath), relativePath);
-        _logger.LogDebug("Resolved external ref '{Reference}' from '{CurrentNodePath}' to node '{ReferencedNodePath}' with fragment '{Fragment}'", reference,
-            currentNodePath, referencedNodePath, fragment ?? "<none>");
+        if (_logger.IsEnabled(LogLevel.Debug))
+            _logger.LogDebug("Resolved external ref '{Reference}' from '{CurrentNodePath}' to node '{ReferencedNodePath}' with fragment '{Fragment}'", reference,
+                currentNodePath, referencedNodePath, fragment ?? "<none>");
         YamlNode referencedRootNode = await GetOrParseYamlRootAsync(projectId, referencedNodePath, cache, cancellationToken)
             .NoSync();
         YamlNode targetNode = string.IsNullOrWhiteSpace(fragment) ? referencedRootNode : ResolveJsonPointer(referencedRootNode, fragment!, referencedNodePath);
