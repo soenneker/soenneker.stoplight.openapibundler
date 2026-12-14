@@ -341,7 +341,7 @@ public sealed class StoplightOpenApiBundler : IStoplightOpenApiBundler
         }
 
         string[] parts = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
-        var stack = new Stack<string>(parts.Length);
+        var stack = new List<string>(parts.Length);
 
         foreach (string part in parts)
         {
@@ -353,14 +353,14 @@ public sealed class StoplightOpenApiBundler : IStoplightOpenApiBundler
                 if (stack.Count == 0)
                     throw new InvalidOperationException($"Cannot normalize node path '{nodePath}' because it escapes above the project root.");
 
-                stack.Pop();
+                stack.RemoveAt(stack.Count - 1);
                 continue;
             }
 
-            stack.Push(part);
+            stack.Add(part);
         }
 
-        return string.Join('/', stack.Reverse());
+        return string.Join('/', stack);
     }
 
     private static string GetDirectoryNodePath(string nodePath)
@@ -412,13 +412,8 @@ public sealed class StoplightOpenApiBundler : IStoplightOpenApiBundler
                         if (resolvedRefNode is not YamlMappingNode resolvedMappingNode)
                             return resolvedRefNode;
 
-                        var mergedMapping = new YamlMappingNode();
-
-                        foreach ((YamlNode key, YamlNode value) in resolvedMappingNode.Children)
-                        {
-                            mergedMapping.Add(CloneYamlNode(key), CloneYamlNode(value));
-                        }
-
+                        // Resolution builds a fresh output tree, so sibling overrides are local to this reference.
+                        var mergedMapping = resolvedMappingNode;
                         foreach ((YamlNode key, YamlNode value) in mappingNode.Children)
                         {
                             if (key is YamlScalarNode scalarKey && string.Equals(scalarKey.Value, "$ref", StringComparison.Ordinal))
@@ -490,7 +485,7 @@ public sealed class StoplightOpenApiBundler : IStoplightOpenApiBundler
             _cacheHitCount++;
             if (_logger.IsEnabled(LogLevel.Debug))
                 _logger.LogDebug("Using cached Stoplight node '{NodePath}'", nodePath);
-            return CloneYamlNode(cachedNode);
+            return cachedNode;
         }
 
         string yaml = await FetchNodeContentAsync(projectId, nodePath, cancellationToken)
@@ -498,9 +493,13 @@ public sealed class StoplightOpenApiBundler : IStoplightOpenApiBundler
         if (_logger.IsEnabled(LogLevel.Debug))
             _logger.LogDebug("Parsing Stoplight node '{NodePath}'", nodePath);
         YamlNode parsedNode = ParseYamlRoot(yaml, nodePath);
-        cache[nodePath] = CloneYamlNode(parsedNode);
-        IReadOnlyList<string> refs = ExtractExternalRefs(yaml);
-        _logger.LogDebug("Parsed Stoplight node '{NodePath}' with {ExternalRefCount} external refs discovered", nodePath, refs.Count);
+        // Only read from the parsed tree. ResolveExternalRefsAsync copies the selected subtree.
+        cache[nodePath] = parsedNode;
+        if (_logger.IsEnabled(LogLevel.Debug))
+        {
+            IReadOnlyList<string> refs = ExtractExternalRefs(yaml);
+            _logger.LogDebug("Parsed Stoplight node '{NodePath}' with {ExternalRefCount} external refs discovered", nodePath, refs.Count);
+        }
 
         return parsedNode;
     }
@@ -542,20 +541,17 @@ public sealed class StoplightOpenApiBundler : IStoplightOpenApiBundler
     private static YamlNode ResolveJsonPointer(YamlNode rootNode, string fragment, string filePath)
     {
         if (fragment == "#")
-            return CloneYamlNode(rootNode);
+            return rootNode;
 
         if (!fragment.StartsWith("#/", StringComparison.Ordinal))
             throw new InvalidOperationException($"Unsupported fragment '{fragment}' in '{filePath}'.");
 
-        string[] segments = fragment[2..]
-                            .Split('/', StringSplitOptions.None)
-                            .Select(UnescapeJsonPointerSegment)
-                            .ToArray();
-
+        ReadOnlySpan<char> pointer = fragment.AsSpan(2);
         YamlNode currentNode = rootNode;
 
-        foreach (string segment in segments)
+        foreach (Range range in pointer.Split('/'))
         {
+            string segment = UnescapeJsonPointerSegment(pointer[range].ToString());
             currentNode = currentNode switch
             {
                 YamlMappingNode mappingNode => ResolveMappingChild(mappingNode, segment, filePath, fragment),
@@ -564,7 +560,7 @@ public sealed class StoplightOpenApiBundler : IStoplightOpenApiBundler
             };
         }
 
-        return CloneYamlNode(currentNode);
+        return currentNode;
     }
 
     private static YamlNode ResolveMappingChild(YamlMappingNode mappingNode, string segment, string filePath, string fragment)
