@@ -4,7 +4,7 @@ using Soenneker.Extensions.HttpResponseMessage;
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
+using System.Buffers;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
@@ -20,12 +20,14 @@ using YamlDotNet.RepresentationModel;
 namespace Soenneker.Stoplight.OpenApiBundler;
 
 /// <inheritdoc cref="IStoplightOpenApiBundler"/>
-public sealed class StoplightOpenApiBundler : IStoplightOpenApiBundler
+public sealed partial class StoplightOpenApiBundler : IStoplightOpenApiBundler
 {
     private const string _stoplightApiBase = "https://stoplight.io/api/v1/projects/";
 
-    private static readonly Regex _stoplightNodeUrlRegex = new("^/api/v1/projects/(?<projectId>[^/]+)/api-docs/nodes/(?<nodePath>.+)$",
-        RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+    private static readonly SearchValues<char> _urlSafe = SearchValues.Create("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~/");
+
+    [GeneratedRegex("^/api/v1/projects/(?<projectId>[^/]+)/api-docs/nodes/(?<nodePath>.+)$", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase)]
+    private static partial Regex StoplightNodeUrlRegex();
 
     private readonly HttpClient _httpClient;
     private readonly ILogger<StoplightOpenApiBundler> _logger;
@@ -128,7 +130,7 @@ public sealed class StoplightOpenApiBundler : IStoplightOpenApiBundler
     {
         content = null;
 
-        if (string.IsNullOrWhiteSpace(payload))
+        if (!payload.AsSpan().TrimStart().StartsWith("{"))
             return false;
 
         try
@@ -153,87 +155,12 @@ public sealed class StoplightOpenApiBundler : IStoplightOpenApiBundler
         }
     }
 
-    private static IReadOnlyList<string> ExtractExternalRefs(string content)
-    {
-        if (string.IsNullOrWhiteSpace(content))
-            return Array.Empty<string>();
-
-        string trimmed = content.TrimStart();
-
-        return LooksLikeJson(trimmed) ? ExtractRefsFromJson(content) : ExtractRefsFromYaml(content);
-    }
-
-    private static bool LooksLikeJson(string content)
-    {
-        return content.Length > 0 && (content[0] == '{' || content[0] == '[');
-    }
-
-    private static IReadOnlyList<string> ExtractRefsFromJson(string json)
+    private static int CountReferences(YamlStream stream)
     {
         var refs = new HashSet<string>(StringComparer.Ordinal);
-
-        using JsonDocument doc = JsonDocument.Parse(json);
-        VisitJsonElement(doc.RootElement, refs);
-
-        return refs.Count == 0 ? Array.Empty<string>() : refs.ToArray();
-
-        static void VisitJsonElement(JsonElement element, HashSet<string> refs)
-        {
-            switch (element.ValueKind)
-            {
-                case JsonValueKind.Object:
-                {
-                    foreach (JsonProperty property in element.EnumerateObject())
-                    {
-                        if (property.NameEquals("$ref") && property.Value.ValueKind == JsonValueKind.String)
-                        {
-                            string? value = property.Value.GetString();
-
-                            if (!string.IsNullOrWhiteSpace(value))
-                                refs.Add(value!);
-                        }
-                        else
-                        {
-                            VisitJsonElement(property.Value, refs);
-                        }
-                    }
-
-                    break;
-                }
-                case JsonValueKind.Array:
-                {
-                    foreach (JsonElement item in element.EnumerateArray())
-                    {
-                        VisitJsonElement(item, refs);
-                    }
-
-                    break;
-                }
-            }
-        }
-    }
-
-    private static IReadOnlyList<string> ExtractRefsFromYaml(string yaml)
-    {
-        var refs = new HashSet<string>(StringComparer.Ordinal);
-
-        try
-        {
-            var stream = new YamlStream();
-            using var reader = new StringReader(yaml);
-            stream.Load(reader);
-
-            foreach (YamlDocument document in stream.Documents)
-            {
-                VisitYamlNode(document.RootNode, refs);
-            }
-
-            return refs.Count == 0 ? Array.Empty<string>() : refs.ToArray();
-        }
-        catch
-        {
-            return ExtractRefsFromYamlFallback(yaml);
-        }
+        foreach (YamlDocument document in stream.Documents)
+            VisitYamlNode(document.RootNode, refs);
+        return refs.Count;
 
         static void VisitYamlNode(YamlNode? node, HashSet<string> refs)
         {
@@ -270,21 +197,6 @@ public sealed class StoplightOpenApiBundler : IStoplightOpenApiBundler
                 }
             }
         }
-    }
-
-    private static IReadOnlyList<string> ExtractRefsFromYamlFallback(string yaml)
-    {
-        var refs = new HashSet<string>(StringComparer.Ordinal);
-
-        foreach (Match match in Regex.Matches(yaml, @"(?m)^\s*\$ref\s*:\s*['""]?(?<ref>[^'""]+)['""]?\s*$"))
-        {
-            string? value = match.Groups["ref"].Value;
-
-            if (!string.IsNullOrWhiteSpace(value))
-                refs.Add(value);
-        }
-
-        return refs.Count == 0 ? Array.Empty<string>() : refs.ToArray();
     }
 
     private static bool IsLocalDocumentRef(string reference)
@@ -332,35 +244,36 @@ public sealed class StoplightOpenApiBundler : IStoplightOpenApiBundler
 
     private static string NormalizeNodePath(string nodePath)
     {
-        string path = nodePath.Replace('\\', '/')
-                              .Trim();
+        ReadOnlySpan<char> path = nodePath.AsSpan().Trim();
+        if (path.IsEmpty)
+            return string.Empty;
+        if (path.Length == nodePath.Length && path[0] != '/' && path[^1] != '/' &&
+            !path.Contains('\\') && !path.Contains("//", StringComparison.Ordinal) &&
+            !path.StartsWith(".") && !path.Contains("/.", StringComparison.Ordinal))
+            return nodePath;
 
-        while (path.StartsWith('/'))
+        Span<char> normalized = path.Length <= 512 ? stackalloc char[path.Length] : new char[path.Length];
+        int length = 0;
+        foreach (Range part in path.SplitAny("/\\"))
         {
-            path = path[1..];
-        }
-
-        string[] parts = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
-        var stack = new List<string>(parts.Length);
-
-        foreach (string part in parts)
-        {
-            if (part == ".")
+            ReadOnlySpan<char> segment = path[part];
+            if (segment.IsEmpty || segment is ".")
                 continue;
-
-            if (part == "..")
+            if (segment is "..")
             {
-                if (stack.Count == 0)
+                if (length == 0)
                     throw new InvalidOperationException($"Cannot normalize node path '{nodePath}' because it escapes above the project root.");
-
-                stack.RemoveAt(stack.Count - 1);
+                length = Math.Max(0, normalized[..length].LastIndexOf('/'));
                 continue;
             }
 
-            stack.Add(part);
+            if (length != 0)
+                normalized[length++] = '/';
+            segment.CopyTo(normalized[length..]);
+            length += segment.Length;
         }
 
-        return string.Join('/', stack);
+        return new string(normalized[..length]);
     }
 
     private static string GetDirectoryNodePath(string nodePath)
@@ -372,8 +285,27 @@ public sealed class StoplightOpenApiBundler : IStoplightOpenApiBundler
 
     private static string EscapeNodePathForUrl(string nodePath)
     {
-        return string.Join('/', nodePath.Split('/')
-                                        .Select(Uri.EscapeDataString));
+        if (!nodePath.AsSpan().ContainsAnyExcept(_urlSafe))
+            return nodePath;
+        // Preserve path separators without allocating a second escaped string.
+        Span<char> buffer = stackalloc char[512];
+        int written = 0;
+        foreach (Range range in nodePath.AsSpan().Split('/'))
+        {
+            if (!Uri.TryEscapeDataString(nodePath.AsSpan(range), buffer[written..], out int count))
+                return Uri.EscapeDataString(nodePath).Replace("%2F", "/", StringComparison.Ordinal);
+
+            written += count;
+            if (range.End.Value < nodePath.Length)
+            {
+                if (written == buffer.Length)
+                    return Uri.EscapeDataString(nodePath).Replace("%2F", "/", StringComparison.Ordinal);
+
+                buffer[written++] = '/';
+            }
+        }
+
+        return new string(buffer[..written]);
     }
 
     private async ValueTask<YamlNode> ResolveExternalRefsAsync(YamlNode node, string projectId, string currentNodePath, IDictionary<string, YamlNode> cache,
@@ -492,19 +424,19 @@ public sealed class StoplightOpenApiBundler : IStoplightOpenApiBundler
             .NoSync();
         if (_logger.IsEnabled(LogLevel.Debug))
             _logger.LogDebug("Parsing Stoplight node '{NodePath}'", nodePath);
-        YamlNode parsedNode = ParseYamlRoot(yaml, nodePath);
+        YamlStream stream = ParseYaml(yaml, nodePath);
+        YamlNode parsedNode = stream.Documents[0].RootNode;
         // Only read from the parsed tree. ResolveExternalRefsAsync copies the selected subtree.
         cache[nodePath] = parsedNode;
         if (_logger.IsEnabled(LogLevel.Debug))
         {
-            IReadOnlyList<string> refs = ExtractExternalRefs(yaml);
-            _logger.LogDebug("Parsed Stoplight node '{NodePath}' with {ExternalRefCount} external refs discovered", nodePath, refs.Count);
+            _logger.LogDebug("Parsed Stoplight node '{NodePath}' with {ExternalRefCount} external refs discovered", nodePath, CountReferences(stream));
         }
 
         return parsedNode;
     }
 
-    private static YamlNode ParseYamlRoot(string yaml, string filePath)
+    private static YamlStream ParseYaml(string yaml, string filePath)
     {
         try
         {
@@ -515,7 +447,7 @@ public sealed class StoplightOpenApiBundler : IStoplightOpenApiBundler
             if (stream.Documents.Count == 0)
                 throw new InvalidOperationException($"No YAML document was found in '{filePath}'.");
 
-            return stream.Documents[0].RootNode;
+            return stream;
         }
         catch (Exception e)
         {
@@ -551,7 +483,9 @@ public sealed class StoplightOpenApiBundler : IStoplightOpenApiBundler
 
         foreach (Range range in pointer.Split('/'))
         {
-            string segment = UnescapeJsonPointerSegment(pointer[range].ToString());
+            ReadOnlySpan<char> segment = pointer[range];
+            if (segment.Contains('~'))
+                segment = UnescapeJsonPointerSegment(segment.ToString());
             currentNode = currentNode switch
             {
                 YamlMappingNode mappingNode => ResolveMappingChild(mappingNode, segment, filePath, fragment),
@@ -563,18 +497,18 @@ public sealed class StoplightOpenApiBundler : IStoplightOpenApiBundler
         return currentNode;
     }
 
-    private static YamlNode ResolveMappingChild(YamlMappingNode mappingNode, string segment, string filePath, string fragment)
+    private static YamlNode ResolveMappingChild(YamlMappingNode mappingNode, ReadOnlySpan<char> segment, string filePath, string fragment)
     {
         foreach ((YamlNode keyNode, YamlNode valueNode) in mappingNode.Children)
         {
-            if (keyNode is YamlScalarNode scalarNode && string.Equals(scalarNode.Value, segment, StringComparison.Ordinal))
+            if (keyNode is YamlScalarNode scalarNode && scalarNode.Value is { } value && segment.SequenceEqual(value))
                 return valueNode;
         }
 
         throw new InvalidOperationException($"Fragment '{fragment}' could not be resolved in '{filePath}'.");
     }
 
-    private static YamlNode ResolveSequenceChild(YamlSequenceNode sequenceNode, string segment, string filePath, string fragment)
+    private static YamlNode ResolveSequenceChild(YamlSequenceNode sequenceNode, ReadOnlySpan<char> segment, string filePath, string fragment)
     {
         if (!int.TryParse(segment, out int index) || index < 0 || index >= sequenceNode.Children.Count)
             throw new InvalidOperationException($"Fragment '{fragment}' could not be resolved in '{filePath}'.");
@@ -617,13 +551,15 @@ public sealed class StoplightOpenApiBundler : IStoplightOpenApiBundler
                 };
             case YamlSequenceNode sequenceNode:
             {
-                var clone = new YamlSequenceNode(sequenceNode.Children.Select(CloneYamlNode))
+                var clone = new YamlSequenceNode()
                 {
                     Anchor = sequenceNode.Anchor,
                     Tag = sequenceNode.Tag,
                     Style = sequenceNode.Style
                 };
 
+                foreach (YamlNode child in sequenceNode.Children)
+                    clone.Add(CloneYamlNode(child));
                 return clone;
             }
             case YamlMappingNode mappingNode:
@@ -652,13 +588,13 @@ public sealed class StoplightOpenApiBundler : IStoplightOpenApiBundler
         if (!Uri.TryCreate(stoplightNodeUrl, UriKind.Absolute, out Uri? uri))
             throw new ArgumentException($"'{stoplightNodeUrl}' is not a valid absolute URL.", nameof(stoplightNodeUrl));
 
-        Match match = _stoplightNodeUrlRegex.Match(uri.AbsolutePath);
+        Match match = StoplightNodeUrlRegex().Match(uri.AbsolutePath);
 
         if (!match.Success)
             throw new ArgumentException($"'{stoplightNodeUrl}' is not a supported Stoplight node URL.", nameof(stoplightNodeUrl));
 
-        string projectId = Uri.UnescapeDataString(match.Groups["projectId"].Value);
-        string nodePath = Uri.UnescapeDataString(match.Groups["nodePath"].Value);
+        string projectId = Uri.UnescapeDataString(match.Groups["projectId"].ValueSpan);
+        string nodePath = Uri.UnescapeDataString(match.Groups["nodePath"].ValueSpan);
 
         if (string.IsNullOrWhiteSpace(projectId) || string.IsNullOrWhiteSpace(nodePath))
             throw new ArgumentException($"'{stoplightNodeUrl}' is missing the project id or node path.", nameof(stoplightNodeUrl));
