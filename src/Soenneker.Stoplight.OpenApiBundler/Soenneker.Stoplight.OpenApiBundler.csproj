@@ -46,6 +46,6 @@
     <ItemGroup>
         <PackageReference Include="Soenneker.Utils.HttpClientCache" Version="11.0.2235" />
         <PackageReference Include="YamlDotNet" Version="18.1.2" />
-        <PackageReference Include="Soenneker.Extensions.HttpResponseMessage" Version="11.0.2799" />
+        <PackageReference Include="Soenneker.Extensions.HttpResponseMessage" Version="11.0.2801" />
     </ItemGroup>
 </Project>
